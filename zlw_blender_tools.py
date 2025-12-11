@@ -15,16 +15,20 @@ import bpy
 import os
 import ast
 import numpy as np
-from bpy.props import StringProperty
+import re
+from bpy.props import StringProperty, IntProperty
 from bpy.types import Panel, Operator, PropertyGroup
 
 # ---------- Helpers ----------
+
+
 def _expand_path(p):
     if not p:
         return p
     p = os.path.expanduser(p)
     p = os.path.abspath(p)
     return p
+
 
 def _to_numpy_from_text_or_npy(text, expect_pairs=False):
     """
@@ -63,17 +67,22 @@ def _to_numpy_from_text_or_npy(text, expect_pairs=False):
     arr = np.asarray(arr).flatten().astype(int)
     return arr
 
+
 def _ensure_edit_mode(context):
     if context.mode != 'EDIT_MESH':
         bpy.ops.object.mode_set(mode='EDIT')
 
+
 def _switch_to_object_mode():
     bpy.ops.object.mode_set(mode='OBJECT')
+
 
 def _switch_to_edit_mode():
     bpy.ops.object.mode_set(mode='EDIT')
 
 # ---------- Operators ----------
+
+
 class MESH_OT_select_vertices(Operator):
     """Select vertices from array or .npy file"""
     bl_idname = "mesh.select_vertices_custom"
@@ -197,7 +206,133 @@ class MESH_OT_select_faces(Operator):
             return {'CANCELLED'}
 
 
+# ---------- ADD: Solo-by-index (natural sort) with Alt+Numpad keymaps ----------
+# global keymap storage for unregister
+addon_keymaps = []
+
+_natural_chunk_regex = re.compile(r'(\d+|\D+)')
+
+
+def _natural_key(name: str):
+    parts = _natural_chunk_regex.findall(name)
+    key = []
+    for p in parts:
+        if p.isdigit():
+            key.append(int(p))
+        else:
+            key.append(p.lower())
+    return key
+
+
+def get_mesh_objs_natural_sorted(context):
+    objs = [obj for obj in context.view_layer.objects if obj.type == 'MESH']
+    objs_sorted = sorted(objs, key=lambda o: _natural_key(o.name))
+    return objs_sorted
+
+
+def solo_mesh_by_index(context, index_zero_based: int):
+    print("[SoloMesh] ===== solo_mesh_by_index called =====")
+    print(f"[SoloMesh] Requested index: {index_zero_based}")
+
+    mesh_objs = get_mesh_objs_natural_sorted(context)
+
+    print(f"[SoloMesh] Mesh list (natural-sorted by name) : {len(mesh_objs)} found")
+    for i, o in enumerate(mesh_objs):
+        print(f"    {i}: {o.name}")
+
+    if not mesh_objs:
+        print("[SoloMesh][ERROR] 没有任何 MESH 对象 (view_layer 里空)")
+        return
+
+    if index_zero_based < 0 or index_zero_based >= len(mesh_objs):
+        print(f"[SoloMesh][ERROR] 索引 {index_zero_based} 越界 (合法范围 0 ~ {len(mesh_objs)-1})")
+        return
+
+    target = mesh_objs[index_zero_based]
+    print(f"[SoloMesh] Target mesh: {target.name}")
+
+    for obj in mesh_objs:
+        hide_this = (obj is not target)
+        obj.hide_set(hide_this)
+        print(f"[SoloMesh] {'HIDE ' if hide_this else 'SHOW '} {obj.name}")
+
+    for obj in context.view_layer.objects:
+        obj.select_set(False)
+
+    # select and set active on target
+    target.select_set(True)
+    context.view_layer.objects.active = target
+    print(f"[SoloMesh] Selected/active set to {target.name}")
+
+    print("[SoloMesh] ===== done solo_mesh_by_index =====")
+
+
+class VIEW3D_OT_solo_mesh_by_index(Operator):
+    """Alt+小键盘数字：按Outliner自然排序只显示某个 mesh（带调试输出）"""
+    bl_idname = "view3d.solo_mesh_by_index"
+    bl_label = "Solo Mesh By Index (Natural Sort, Debug)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    index: IntProperty(
+        name="Mesh Index (0-based)",
+        description="第几个mesh（0=Alt+Num1, 1=Alt+Num2, ... 9=Alt+Num0）",
+        default=0,
+        min=0,
+    )
+
+    def execute(self, context):
+        print("--------------------------------------------------")
+        print(f"[SoloMesh] Operator EXECUTE called with index={self.index}")
+        solo_mesh_by_index(context, self.index)
+        print("[SoloMesh] Operator EXECUTE done.")
+        print("--------------------------------------------------")
+        return {'FINISHED'}
+
+
+def register_keymaps():
+    wm = bpy.context.window_manager
+    kc = wm.keyconfigs.addon
+    if kc is None:
+        print("[SoloMesh][WARN] keyconfigs.addon 不可用，keymap暂时没绑上。")
+        return
+
+    km = kc.keymaps.new(name="3D View", space_type='VIEW_3D', region_type='WINDOW')
+
+    key_defs = [
+        ('NUMPAD_0', 0),
+        ('NUMPAD_1', 1),
+        ('NUMPAD_2', 2),
+        ('NUMPAD_3', 3),
+        ('NUMPAD_4', 4),
+        ('NUMPAD_5', 5),
+        ('NUMPAD_6', 6),
+        ('NUMPAD_7', 7),
+        ('NUMPAD_8', 8),
+        ('NUMPAD_9', 9),
+    ]
+
+    print("[SoloMesh] ===== Register Keymaps (Alt+Numpad) =====")
+    for key, idx in key_defs:
+        kmi = km.keymap_items.new(idname="view3d.solo_mesh_by_index", type=key, value='PRESS', alt=True)
+        kmi.properties.index = idx
+        addon_keymaps.append((km, kmi))
+        shownum = "Num{}".format((idx + 1) if idx < 9 else 0)
+        print(f"[SoloMesh] 绑定 Alt+{shownum} ({key}) -> index {idx}")
+    print("[SoloMesh] Keymap register done.")
+
+
+def unregister_keymaps():
+    print("[SoloMesh] ===== Unregister Keymaps =====")
+    for km, kmi in addon_keymaps:
+        print(f"[SoloMesh] 移除 {kmi.type} alt={kmi.alt} -> index {getattr(kmi.properties, 'index', '?')}")
+        km.keymap_items.remove(kmi)
+    addon_keymaps.clear()
+    print("[SoloMesh] Keymaps cleared.")
+# ---------- END ADD ---------------------------------------------------------
+
 # ---------- UI ----------
+
+
 class MeshSelectorProperties(PropertyGroup):
     vertices_input: StringProperty(
         name="Vertices",
@@ -264,16 +399,23 @@ classes = [
     MESH_OT_select_edges,
     MESH_OT_select_faces,
     VIEW3D_PT_mesh_selector,
+    VIEW3D_OT_solo_mesh_by_index,  # <-- added
 ]
+
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.mesh_selector_props = bpy.props.PointerProperty(type=MeshSelectorProperties)
+    # register keymaps for solo operator
+    register_keymaps()
+
 
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    # unregister keymaps
+    unregister_keymaps()
     del bpy.types.Scene.mesh_selector_props
 
 
